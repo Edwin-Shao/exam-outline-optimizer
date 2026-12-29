@@ -33,15 +33,18 @@
 
 ## 快速安装（作为 Agent Skill 使用）
 
-### 全局安装（推荐，任意项目可用）
-```bash
-git clone https://github.com/Edwin-Shao/exam-outline-optimizer.git ~/.gemini/config/skills/exam-outline-optimizer
-```
+把仓库克隆到你的 Agent 的技能目录即可（不同平台路径不同），例如：
 
-### 项目局部安装
 ```bash
+# Muse
+git clone https://github.com/Edwin-Shao/exam-outline-optimizer.git ~/workspace/custom-skills/exam-outline-optimizer
+# Gemini
+git clone https://github.com/Edwin-Shao/exam-outline-optimizer.git ~/.gemini/config/skills/exam-outline-optimizer
+# 项目局部（.agents 约定）
 git clone https://github.com/Edwin-Shao/exam-outline-optimizer.git .agents/skills/exam-outline-optimizer
 ```
+
+`SKILL.md` 里用 `<skill-dir>` 指代安装目录，换平台时替换成实际路径即可。
 
 安装完成后，在对话中直接向 Agent 提出需求（例如：“用 `exam-outline-optimizer` 帮我评测/对比这份期末复习提纲 PDF”），Agent 会先弹出**开考前资料引导清单**收集提纲、原始资料、个人背书速度与复习时间，再自动执行完整仿真流程。
 
@@ -60,8 +63,20 @@ exam-outline-optimizer/
 │   ├── examiner_guide.md                # 隔离出题与 10 套盲测卷拆分规范
 │   ├── student_auditor_protocol.md      # 禁先验闭卷作答协议 + 防偷跑审计标准
 │   └── optimization_playbook.md         # 四象限诊断、剪枝/补漏/助记改写与 ROI 分层手册
-└── templates/
-    └── score_comparison_report.md       # 成绩卡与横向对比榜输出模板
+├── templates/
+│   └── score_comparison_report.md       # 成绩卡与横向对比榜输出模板
+├── examples/                            # 可直接运行的示例 profile / schedule / atomic_outline
+└── tests/
+    └── test_engines.py                  # 引擎回归测试（标准库 unittest，零依赖）
+```
+
+先拿示例验证安装：
+
+```bash
+python3 scripts/memory_model.py --profile examples/profile.json \
+  --schedule examples/schedule.json --outline examples/atomic_outline.json \
+  --out-dir ./run_example/ --num-exams 10 --what-if
+python3 -m unittest discover -s tests -v
 ```
 
 ---
@@ -92,6 +107,8 @@ python3 scripts/evaluator_stats.py \
   --jitter-min 0.80 \
   --jitter-max 0.90
 ```
+
+输入会做严格校验并给出可读报错（不抛 traceback）：提纲不能为空、知识点 `id` 必须存在且唯一、题型/格式取值必须合法；阅卷文件默认必须正好 10 套（校准卷可用 `--expected-papers` 覆盖）、单题得分不得超过满分、jitter 区间必须满足 `0 < min <= max <= 1`，空的 blank 卷不会再误判 PASS。非 100 分制的试卷，失分拆解与薄弱主题也会统一归一化到百分制。
 
 ---
 

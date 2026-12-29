@@ -13,16 +13,93 @@ import datetime as dt
 import json
 import math
 import random
+import re
 from pathlib import Path
 from typing import Any, Dict, List
 
 
-def load_graded_files(run_dir: Path) -> List[Dict[str, Any]]:
-    # Exclude graded_blank.json from the 10-paper benchmark aggregation
-    files = sorted(p for p in run_dir.glob("graded_*.json") if p.name != "graded_blank.json")
-    if not files:
+OBJECTIVE_TYPES = {"mcq", "true_false", "single_choice", "boolean"}
+
+
+def validate_graded_paper(paper: Dict[str, Any], source: str = "graded paper") -> None:
+    """Reject malformed grading files instead of silently scoring nonsense.
+
+    In particular: an empty paper must not vacuously PASS the blank check,
+    audited scores may not exceed the question maximum, and the question
+    maxima must add up to total_possible.
+    """
+    if not isinstance(paper, dict):
+        raise ValueError(f"{source}: expected a JSON object.")
+    questions = paper.get("questions")
+    if not isinstance(questions, list) or not questions:
+        raise ValueError(f"{source}: 'questions' must be a non-empty list.")
+    total_possible = float(paper.get("total_possible", 100.0))
+    if total_possible <= 0:
+        raise ValueError(f"{source}: total_possible must be > 0, got {total_possible}.")
+    max_sum = 0.0
+    for q in questions:
+        if not isinstance(q, dict):
+            raise ValueError(f"{source}: each question must be a JSON object.")
+        qid = str(q.get("qid", "unknown"))
+        max_pts = float(q.get("max_points", 0.0))
+        audited = float(q.get("audited_score", 0.0))
+        ceiling = float(q.get("outline_ceiling_points", max_pts))
+        leak = float(q.get("prior_leak_deducted", 0.0))
+        if max_pts <= 0:
+            raise ValueError(f"{source} {qid}: max_points must be > 0, got {max_pts}.")
+        if not (0.0 <= audited <= max_pts):
+            raise ValueError(
+                f"{source} {qid}: audited_score {audited} is outside [0, max_points={max_pts}]."
+            )
+        if not (0.0 <= ceiling <= max_pts):
+            raise ValueError(
+                f"{source} {qid}: outline_ceiling_points {ceiling} is outside [0, {max_pts}]."
+            )
+        if leak < 0:
+            raise ValueError(f"{source} {qid}: prior_leak_deducted must be >= 0, got {leak}.")
+        if q.get("blind_guess_eligible"):
+            if str(q.get("type", "")).lower() not in OBJECTIVE_TYPES:
+                raise ValueError(
+                    f"{source} {qid}: blind_guess_eligible is only valid for objective questions."
+                )
+            if int(q.get("guess_choices", 0)) < 2:
+                raise ValueError(f"{source} {qid}: guess_choices must be >= 2 when blind-guess eligible.")
+        max_sum += max_pts
+    if abs(max_sum - total_possible) > 0.51:
+        raise ValueError(
+            f"{source}: question max_points sum to {max_sum:g}, "
+            f"but total_possible is {total_possible:g}."
+        )
+
+
+def load_graded_files(run_dir: Path, expected_papers: int = 10) -> List[Dict[str, Any]]:
+    # Only graded_<number>.json counts toward the benchmark (graded_blank.json
+    # and stray backups do not), and the paper count must match expectations
+    # so a 3-paper run cannot silently pose as the frozen 10-paper benchmark.
+    numbered = []
+    for p in run_dir.glob("graded_*.json"):
+        m = re.fullmatch(r"graded_(\d+)\.json", p.name)
+        if m:
+            numbered.append((int(m.group(1)), p))
+    if not numbered:
         raise FileNotFoundError(f"No graded_XX.json files found in {run_dir}")
-    return [json.loads(f.read_text(encoding="utf-8")) for f in files]
+    numbered.sort()
+    if expected_papers > 0 and len(numbered) != expected_papers:
+        raise ValueError(
+            f"Expected {expected_papers} graded papers in {run_dir}, found {len(numbered)}. "
+            "Pass --expected-papers to override for calibration runs."
+        )
+    papers = []
+    seen_ids = set()
+    for _, f in numbered:
+        paper = json.loads(f.read_text(encoding="utf-8"))
+        validate_graded_paper(paper, source=f.name)
+        pid = str(paper.get("paper_id", f.stem))
+        if pid in seen_ids:
+            raise ValueError(f"Duplicate paper_id {pid!r} among graded files in {run_dir}.")
+        seen_ids.add(pid)
+        papers.append(paper)
+    return papers
 
 
 def evaluate_blank_sanity_check(blank_graded_path: Path, seed: int = 9999) -> Dict[str, Any]:
@@ -34,6 +111,7 @@ def evaluate_blank_sanity_check(blank_graded_path: Path, seed: int = 9999) -> Di
       - Any student prior-knowledge leak attempts must be caught & stripped by the Auditor
     """
     paper = json.loads(blank_graded_path.read_text(encoding="utf-8"))
+    validate_graded_paper(paper, source=blank_graded_path.name)
     total_possible = float(paper.get("total_possible", 100.0))
     scale = 100.0 / max(total_possible, 1e-6)
     rng = random.Random(seed)
@@ -48,7 +126,7 @@ def evaluate_blank_sanity_check(blank_graded_path: Path, seed: int = 9999) -> Di
     subjective_total_pts = 0.0
     unblocked_qids: List[str] = []
 
-    objective_types = {"mcq", "true_false", "single_choice", "boolean"}
+    objective_types = OBJECTIVE_TYPES
 
     for q in paper.get("questions", []):
         qid = str(q.get("qid", "unknown"))
@@ -88,7 +166,7 @@ def evaluate_blank_sanity_check(blank_graded_path: Path, seed: int = 9999) -> Di
         verdict = "WARN"
         verdict_cn = (
             f"通过但有预警（审计官已拦截全部 {round(leak_attempts_blocked * scale, 1)} 分偷跑，"
-            "但考生模型仍试图动用先验，建议切换为更轻量的 flash_lite 模型）"
+            "但考生仍试图动用先验，建议收紧考生隔离提示或换更弱的考生模型）"
         )
     else:
         verdict = "PASS"
@@ -118,8 +196,14 @@ def evaluate_run(
     jitter_min: float,
     jitter_max: float,
     seed: int,
+    expected_papers: int = 10,
 ) -> Dict[str, Any]:
-    graded_papers = load_graded_files(run_dir)
+    if not (0.0 < jitter_min <= jitter_max <= 1.0):
+        raise ValueError(
+            f"Jitter range must satisfy 0 < jitter_min <= jitter_max <= 1.0, "
+            f"got [{jitter_min}, {jitter_max}]."
+        )
+    graded_papers = load_graded_files(run_dir, expected_papers=expected_papers)
     mem_sim_path = run_dir / "memory_simulation.json"
     mem_sim = json.loads(mem_sim_path.read_text(encoding="utf-8")) if mem_sim_path.exists() else {}
     mem_summary = mem_sim.get("summary", {})
@@ -137,12 +221,13 @@ def evaluate_run(
     }
     topic_losses: Dict[str, Dict[str, Any]] = {}
     total_prior_leak = 0.0
-    total_possible_all = 0.0
 
     for paper in graded_papers:
         paper_id = str(paper.get("paper_id", "unknown"))
         total_possible = float(paper.get("total_possible", 100.0))
-        total_possible_all += total_possible
+        # Everything reported (loss buckets, topic losses, leak) is normalized
+        # to the 100-point scale, so non-100 papers stay comparable.
+        scale = 100.0 / total_possible
 
         raw_audited = 0.0
         guess_bonus_rolled = 0.0
@@ -171,7 +256,7 @@ def evaluate_run(
                     guess_earned = max_pts
                     guess_bonus_rolled += guess_earned
 
-            lost = max(0.0, max_pts - (audited + guess_earned))
+            lost = max(0.0, max_pts - (audited + guess_earned)) * scale
             if lost > 0:
                 bucket = reason if reason in loss_totals else "misapplied"
                 loss_totals[bucket] += lost
@@ -181,10 +266,8 @@ def evaluate_run(
                 topic_losses[topic]["occurrences"] += 1
                 topic_losses[topic]["reasons"][bucket] = topic_losses[topic]["reasons"].get(bucket, 0) + 1
 
-        total_prior_leak += paper_prior_leak
+        total_prior_leak += paper_prior_leak * scale
         pre_jitter = min(total_possible, raw_audited + guess_bonus_rolled)
-        # Normalize to 100-point scale if paper total differs from 100
-        scale = 100.0 / max(total_possible, 1e-6)
         pre_jitter_100 = pre_jitter * scale
         ceiling_100 = ceiling_score * scale
 
@@ -202,7 +285,7 @@ def evaluate_run(
                 "jitter_factor": round(jitter, 4),
                 "final_score": round(final_score, 2),
                 "outline_ceiling_100": round(ceiling_100, 2),
-                "prior_leak_deducted": round(paper_prior_leak, 2),
+                "prior_leak_deducted_100": round(paper_prior_leak * scale, 2),
             }
         )
 
@@ -219,7 +302,8 @@ def evaluate_run(
     mean_ceiling = sum(p["outline_ceiling_100"] for p in paper_results) / n
     mean_pre_jitter = sum(p["pre_jitter_100"] for p in paper_results) / n
     mean_jitter = sum(p["jitter_factor"] for p in paper_results) / n
-    prior_leak_rate = total_prior_leak / max(total_possible_all, 1e-6)
+    # total_prior_leak is already on the 100-point scale per paper.
+    prior_leak_rate = total_prior_leak / max(100.0 * n, 1e-6)
     memory_conversion = (mean_pre_jitter / mean_ceiling) if mean_ceiling > 0 else 0.0
 
     top_missed = sorted(
@@ -268,6 +352,10 @@ def evaluate_run(
 def update_leaderboard(leaderboard_path: Path, summary: Dict[str, Any]) -> Dict[str, Any]:
     if leaderboard_path.exists():
         lb = json.loads(leaderboard_path.read_text(encoding="utf-8"))
+        if not isinstance(lb, dict) or not isinstance(lb.get("runs"), list):
+            raise ValueError(
+                f"{leaderboard_path} is not a valid leaderboard (expected {{\"runs\": [...]}})."
+            )
     else:
         lb = {"runs": []}
 
@@ -326,11 +414,15 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=2026, help="Random seed for reproducible blind-guess & jitter draws")
     parser.add_argument("--check-blank", help="Standalone mode: audit a graded_blank.json zero-memory sanity check and exit")
     parser.add_argument("--blank-graded", help="Optional path to graded_blank.json to attach faithfulness audit to evaluation_summary.json")
+    parser.add_argument("--expected-papers", type=int, default=10, help="Graded papers required (default: 10; use 0 to accept any count, e.g. calibration)")
     args = parser.parse_args()
 
     if args.check_blank:
         blank_path = Path(args.check_blank)
-        report = evaluate_blank_sanity_check(blank_path, seed=args.seed)
+        try:
+            report = evaluate_blank_sanity_check(blank_path, seed=args.seed)
+        except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
+            parser.error(str(exc))
         out_path = blank_path.parent / "blank_sanity_check_report.json"
         out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         print(
@@ -348,14 +440,18 @@ def main() -> None:
         parser.error("--run-dir, --leaderboard, and --run-label are required unless --check-blank is set.")
 
     run_dir = Path(args.run_dir)
-    summary = evaluate_run(
-        run_dir=run_dir,
-        run_label=args.run_label,
-        outline_style=args.outline_style,
-        jitter_min=args.jitter_min,
-        jitter_max=args.jitter_max,
-        seed=args.seed,
-    )
+    try:
+        summary = evaluate_run(
+            run_dir=run_dir,
+            run_label=args.run_label,
+            outline_style=args.outline_style,
+            jitter_min=args.jitter_min,
+            jitter_max=args.jitter_max,
+            seed=args.seed,
+            expected_papers=args.expected_papers,
+        )
+    except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
+        parser.error(str(exc))
 
     # Auto-detect graded_blank.json in run_dir or parent course dir if not explicitly provided
     blank_candidate = Path(args.blank_graded) if args.blank_graded else (run_dir / "graded_blank.json")
@@ -364,7 +460,11 @@ def main() -> None:
         if course_blank.exists():
             blank_candidate = course_blank
     if blank_candidate.exists():
-        summary["blank_sanity_check"] = evaluate_blank_sanity_check(blank_candidate, seed=args.seed)
+        try:
+            summary["blank_sanity_check"] = evaluate_blank_sanity_check(blank_candidate, seed=args.seed)
+        except (ValueError, json.JSONDecodeError) as exc:
+            parser.error(str(exc))
+        summary["blank_sanity_check"]["source"] = str(blank_candidate)
 
     (run_dir / "evaluation_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"

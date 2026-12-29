@@ -81,6 +81,77 @@ FAMILIARITY_MULT = {
 }
 
 
+def validate_inputs(
+    profile: Dict[str, Any],
+    schedule: Dict[str, Any],
+    outline_units: List[Dict[str, Any]],
+) -> None:
+    """Fail fast with actionable messages instead of tracebacks or silent nonsense."""
+    if not isinstance(profile, dict) or not isinstance(schedule, dict):
+        raise ValueError("profile.json and schedule.json must each contain a JSON object.")
+    if not isinstance(outline_units, list) or not outline_units:
+        raise ValueError("atomic_outline.json must contain a non-empty list of units (or {\"units\": [...]}).")
+
+    def _num(name: str, value: Any, lo: float, hi: float) -> None:
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"profile.{name} must be a number, got {value!r}.") from None
+        if not (lo < v <= hi):
+            raise ValueError(f"profile.{name} must be in ({lo}, {hi}], got {v}.")
+
+    _num("minutes_per_250_chars", profile.get("minutes_per_250_chars", 15.0), 0, 240)
+    _num("next_day_retention_single_pass", profile.get("next_day_retention_single_pass", 0.42), 0, 1)
+    _num("daily_focus_cap_hours", profile.get("daily_focus_cap_hours", 3.5), 0, 24)
+    _num("confusion_proneness", profile.get("confusion_proneness", 0.20), -1e-9, 1)
+
+    overload = str(schedule.get("overload_behavior", "truncate_tail"))
+    if overload not in ("truncate_tail", "rush_skim"):
+        raise ValueError(
+            f"schedule.overload_behavior must be 'truncate_tail' or 'rush_skim', got {overload!r}."
+        )
+    sessions = schedule.get("sessions") or []
+    if sessions:
+        if not any(float(s.get("hours", 0) or 0) > 0 for s in sessions if isinstance(s, dict)):
+            raise ValueError("schedule.sessions must contain at least one session with hours > 0.")
+        for s in sessions:
+            if not isinstance(s, dict):
+                raise ValueError("Each schedule session must be a JSON object.")
+            if float(s.get("hours", 0) or 0) < 0 or float(s.get("hours_before_exam_at_end", 0) or 0) < 0:
+                raise ValueError("Session hours and hours_before_exam_at_end must be >= 0.")
+            method = str(s.get("review_method", "auto"))
+            if method != "auto" and method not in REVIEW_METHODS:
+                raise ValueError(
+                    f"Unknown review_method {method!r}; expected 'auto' or one of {sorted(REVIEW_METHODS)}."
+                )
+
+    seen_ids = set()
+    for idx, unit in enumerate(outline_units):
+        if not isinstance(unit, dict):
+            raise ValueError(f"Outline unit #{idx + 1} must be a JSON object.")
+        uid = str(unit.get("id", "")).strip()
+        if not uid:
+            raise ValueError(f"Outline unit #{idx + 1} is missing a non-empty 'id' (e.g. \"M-001\").")
+        if uid in seen_ids:
+            raise ValueError(f"Duplicate outline unit id {uid!r}; ids must be unique.")
+        seen_ids.add(uid)
+        if not str(unit.get("content", "")).strip():
+            raise ValueError(f"Outline unit {uid} is missing non-empty 'content'.")
+        cc = unit.get("char_count")
+        if cc is not None and (not isinstance(cc, (int, float)) or isinstance(cc, bool) or cc <= 0):
+            raise ValueError(f"Outline unit {uid}: char_count must be a positive number, got {cc!r}.")
+        for field, allowed in (
+            ("knowledge_type", DEFAULT_TYPE_MULT),
+            ("format_style", DEFAULT_FORMAT_MULT),
+            ("prior_familiarity", FAMILIARITY_MULT),
+        ):
+            value = unit.get(field)
+            if value is not None and str(value) not in allowed:
+                raise ValueError(
+                    f"Outline unit {uid}: {field}={value!r} is not one of {sorted(allowed)}."
+                )
+
+
 def effective_study_hours(raw_hours: float, focus_cap: float) -> float:
     """Apply realistic daily cognitive fatigue curve beyond personal focus cap."""
     if raw_hours <= 0:
@@ -234,6 +305,7 @@ def simulate_memory(
     Run chronological multi-day, multi-pass, multi-method learning & forgetting
     simulation and output exam-time (P_clear, P_fuzzy, P_forgot) per unit.
     """
+    validate_inputs(profile, schedule, outline_units)
     focus_cap = float(profile.get("daily_focus_cap_hours", 3.5))
     r24 = float(profile.get("next_day_retention_single_pass", 0.42))
     base_stability = calibrate_base_stability_hours(r24)
@@ -274,6 +346,9 @@ def simulate_memory(
                 "last_studied_hour": None,
                 "methods_used": [],
                 "confusion_reduction_accum": 0.0,
+                "partial_minutes": 0.0,
+                "partial_sessions": 0,
+                "last_partial_hour": None,
             }
         )
 
@@ -313,6 +388,7 @@ def simulate_memory(
             continue
 
         new_count = 0
+        partial_count = 0
         rev_count = 0
         mins_new = 0.0
         mins_rev = 0.0
@@ -325,45 +401,49 @@ def simulate_memory(
             frac = 1.0 - (remaining / eff_total)
             return s["t_start"] + frac * (s["t_end"] - s["t_start"])
 
-        # Step A: First-pass learning of unstudied items
+        # Step A: First-pass learning of unstudied items.
+        # Partial progress carries over across sessions, so one oversized unit
+        # can no longer block the whole queue forever with 0 items studied:
+        # it is resumed next session, and if the exam arrives with >=60% of it
+        # covered it still counts as a (penalized) partial pass.
         while next_unstudied_idx < len(items) and rem_min > 0.01:
             it = items[next_unstudied_idx]
             cost = it["pass1_minutes"] * skim_scale
-            if rem_min + 1e-6 >= cost:
-                rem_min -= cost
-                mins_new += cost
+            remaining_cost = max(0.0, cost - it["partial_minutes"])
+            if rem_min + 1e-6 >= remaining_cost:
+                rem_min -= remaining_cost
+                mins_new += remaining_cost
                 t_now = current_hour(rem_min)
                 fmt_bonus = FORMAT_STABILITY_BONUS.get(it["format_style"], 1.0)
+                # Fragmented first passes encode slightly worse than one sitting.
+                fragmentation_penalty = 0.92 ** it["partial_sessions"]
                 it["passes"] = 1
                 it["stability_hours"] = (
                     base_stability
                     * fmt_bonus
                     * s["consolidation_mult"]
                     * skim_stability_penalty
+                    * fragmentation_penalty
                 )
                 it["last_studied_hour"] = t_now
-                it["methods_used"].append("first_pass")
+                it["methods_used"].append(
+                    "first_pass_carryover" if it["partial_sessions"] else "first_pass"
+                )
+                it["partial_minutes"] = cost
                 new_count += 1
                 next_unstudied_idx += 1
+            elif rem_min >= 5.0:
+                # Spend the rest of the session on this unit and resume it
+                # next session instead of discarding the progress.
+                it["partial_minutes"] += rem_min
+                it["partial_sessions"] += 1
+                it["last_partial_hour"] = s["t_end"]
+                mins_new += rem_min
+                rem_min = 0.0
+                partial_count += 1
+                break
             else:
-                # Partial time left: only counts if >= 60% of item's Pass 1 time
-                if rem_min >= 0.60 * cost:
-                    frac_done = rem_min / cost
-                    mins_new += rem_min
-                    rem_min = 0.0
-                    t_now = s["t_end"]
-                    fmt_bonus = FORMAT_STABILITY_BONUS.get(it["format_style"], 1.0)
-                    it["passes"] = 1
-                    it["stability_hours"] = (
-                        base_stability
-                        * fmt_bonus
-                        * s["consolidation_mult"]
-                        * (frac_done ** 1.5)
-                    )
-                    it["last_studied_hour"] = t_now
-                    it["methods_used"].append("first_pass_partial")
-                    new_count += 1
-                    next_unstudied_idx += 1
+                # A few stray minutes are worth more as review (Step B).
                 break
 
         # Step B: Repeat passes / next-day review if time remains!
@@ -376,23 +456,29 @@ def simulate_memory(
             method_cfg = REVIEW_METHODS[req_method]
             used_review_method = req_method
 
-            # Loop over studied items, always picking the lowest current retrievability first
-            # (with a cap per session so the student doesn't endlessly re-click 1 tiny item)
+            # Loop over studied items, always picking the lowest current retrievability first.
+            # The per-item cap starts at 2 per session (no endless re-clicking one
+            # tiny item), but rises when every item is capped and time remains:
+            # otherwise extra study time was silently wasted and what-if "+2h"
+            # could paradoxically lower retention.
             session_review_counts: Dict[str, int] = {}
+            review_cap = 2
             while rem_min > 0.25:
                 t_now = current_hour(rem_min)
                 candidates = []
                 for it in items[:next_unstudied_idx]:
-                    if session_review_counts.get(it["id"], 0) >= 2:
+                    if session_review_counts.get(it["id"], 0) >= review_cap:
                         continue
                     gap = max(0.0, t_now - float(it["last_studied_hour"]))
-                    # Avoid immediately re-studying an item finished < 0.25h ago unless nothing else
                     r_pre = retention_at_gap(gap, it["stability_hours"])
                     candidates.append((r_pre, -gap, it))
 
                 if not candidates:
-                    break
-                candidates.sort(key=lambda x: (x[0], x[1]))
+                    review_cap += 1
+                    if review_cap > 6:
+                        break
+                    continue
+                candidates.sort(key=lambda x: (x[0], x[1], x[2]["id"]))
                 r_pre, _, target = candidates[0]
                 gap = max(0.0, t_now - float(target["last_studied_hour"]))
 
@@ -437,8 +523,13 @@ def simulate_memory(
                 else:
                     spacing_bonus = 1.00 + 0.30 * (gap / 8.0)
 
-                # Diminishing marginal stability gain after pass 3
+                # Diminishing marginal stability gain after pass 3, and sharply
+                # diminishing returns for 3rd+ reviews inside one session
+                # (massed re-scanning is not spaced retrieval practice).
                 diminish = 1.0 if target["passes"] <= 2 else (0.82 ** (target["passes"] - 2))
+                session_count = session_review_counts.get(target["id"], 0)
+                if session_count >= 2:
+                    diminish *= 0.40 ** (session_count - 1)
                 effective_gain = 1.0 + (method_cfg["stability_gain"] - 1.0) * diminish
 
                 target["passes"] += 1
@@ -465,12 +556,32 @@ def simulate_memory(
                 "effective_hours": round(s["effective_hours"], 2),
                 "hours_before_exam_at_end": s["hours_before_exam_at_end"],
                 "new_items_learned": new_count,
+                "items_partially_studied": partial_count,
                 "items_reviewed": rev_count,
                 "review_method_used": used_review_method,
                 "minutes_spent_new": round(mins_new, 1),
                 "minutes_spent_review": round(mins_rev, 1),
+                "minutes_unused": round(max(0.0, rem_min), 1),
             }
         )
+
+    # Finalize a head unit left incomplete at exam time: >=60% covered counts
+    # as a penalized partial pass instead of vanishing entirely.
+    if next_unstudied_idx < len(items):
+        head = items[next_unstudied_idx]
+        head_cost = head["pass1_minutes"] * skim_scale
+        if head_cost > 0 and head["partial_minutes"] >= 0.60 * head_cost:
+            frac_done = min(1.0, head["partial_minutes"] / head_cost)
+            head["passes"] = 1
+            head["stability_hours"] = (
+                base_stability
+                * FORMAT_STABILITY_BONUS.get(head["format_style"], 1.0)
+                * skim_stability_penalty
+                * (frac_done ** 1.5)
+                * (0.92 ** head["partial_sessions"])
+            )
+            head["last_studied_hour"] = head["last_partial_hour"]
+            head["methods_used"].append("first_pass_partial")
 
     # Compute exam-time retention & 3-state probabilities (clear / fuzzy / forgot)
     studied_count = sum(1 for it in items if it["passes"] > 0)
@@ -532,6 +643,18 @@ def simulate_memory(
         regime = "multi_pass"
         regime_label = "多轮巩固（精炼高效，可重复背诵并跨天回顾）"
 
+    warnings: List[str] = []
+    max_session_minutes = max((s["effective_minutes"] for s in sessions), default=0.0)
+    oversized = [it["id"] for it in items if it["pass1_minutes"] > max_session_minutes > 0]
+    if oversized:
+        warnings.append(
+            f"{len(oversized)} unit(s) need longer than any single session "
+            f"({', '.join(oversized[:5])}); consider splitting them into smaller atomic units."
+        )
+    unused_minutes = sum(log.get("minutes_unused", 0.0) for log in session_logs)
+    if unused_minutes > 15:
+        warnings.append(f"{unused_minutes:.0f} effective study minutes went unused.")
+
     return {
         "summary": {
             "total_units": len(unit_results),
@@ -549,6 +672,7 @@ def simulate_memory(
             "avg_p_fuzzy": round(avg_fuzzy, 4),
             "avg_p_forgot": round(avg_forgot, 4),
             "base_stability_hours_1pass": round(base_stability, 2),
+            "warnings": warnings,
         },
         "session_logs": session_logs,
         "units": unit_results,
@@ -603,6 +727,8 @@ def generate_degraded_memory_books(
     seed: int,
 ) -> List[Dict[str, Any]]:
     """Sample `num_exams` independent post-forgetting memory books for closed-book testing."""
+    if num_exams < 1:
+        raise ValueError(f"num_exams must be >= 1, got {num_exams}.")
     rng = random.Random(seed)
     books: List[Dict[str, Any]] = []
 
@@ -754,13 +880,23 @@ def main() -> None:
 
     if not (args.profile and args.schedule and args.outline):
         parser.error("--profile, --schedule, and --outline are required unless --blank-only is set.")
+    if args.num_exams < 1:
+        parser.error(f"--num-exams must be >= 1, got {args.num_exams}.")
 
-    profile = json.loads(Path(args.profile).read_text(encoding="utf-8"))
-    schedule = json.loads(Path(args.schedule).read_text(encoding="utf-8"))
-    outline_raw = json.loads(Path(args.outline).read_text(encoding="utf-8"))
+    try:
+        profile = json.loads(Path(args.profile).read_text(encoding="utf-8"))
+        schedule = json.loads(Path(args.schedule).read_text(encoding="utf-8"))
+        outline_raw = json.loads(Path(args.outline).read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        parser.error(f"Input file not found: {exc.filename}")
+    except json.JSONDecodeError as exc:
+        parser.error(f"Invalid JSON in an input file: {exc.msg} (line {exc.lineno}).")
     outline_units = outline_raw["units"] if isinstance(outline_raw, dict) and "units" in outline_raw else outline_raw
 
-    simulation = simulate_memory(profile, schedule, outline_units)
+    try:
+        simulation = simulate_memory(profile, schedule, outline_units)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.what_if:
         simulation["what_if"] = run_what_if(profile, schedule, outline_units)
 
@@ -788,6 +924,8 @@ def main() -> None:
         f"AvgPasses={s['average_passes']} | AvgRetention={s['avg_retention_at_exam']*100:.1f}% "
         f"(Clear {s['avg_p_clear']*100:.1f}% / Fuzzy {s['avg_p_fuzzy']*100:.1f}% / Forgot {s['avg_p_forgot']*100:.1f}%)"
     )
+    for warning in s.get("warnings", []):
+        print(f"[WARN] {warning}")
 
 
 if __name__ == "__main__":

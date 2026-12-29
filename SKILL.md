@@ -75,7 +75,7 @@ Store simulation state inside the active project workspace (never inside the ski
 
 ### Phase 1: Frozen Blind Exam Suite Generation (Once Per Course)
 - If `.exam-sim/<course_id>/exams/paper_10_questions.json` already exists and the user is comparing another outline for the same course, **skip generation and reuse the frozen suite**.
-- Otherwise, read [examiner_guide.md](./references/examiner_guide.md) and launch an isolated **Examiner subagent** (`invoke_subagent`) given **only** the raw course materials (never the outline).
+- Otherwise, read [examiner_guide.md](./references/examiner_guide.md) and launch an isolated **Examiner subagent** (a fresh subagent given only the materials named below) given **only** the raw course materials (never the outline).
 - Have it generate:
   - **10 Blind Benchmark Papers** (`paper_01`..`paper_10`, split into `_questions.json` and `_rubric.json`), spanning varied teacher styles and topic distributions.
   - *(Optimize Mode only)* **5 Separate Calibration Papers** (`calib_01`..`calib_05`) so optimization never overfits to the 10 blind benchmark papers.
@@ -86,21 +86,21 @@ Before trusting any outline scores, verify that your Student + Auditor isolation
 1. Skip if `.exam-sim/<course_id>/blank_check/blank_sanity_check_report.json` already exists with `verdict: "PASS"` (unless you changed the Student model).
 2. Generate an empty memory book:
    ```bash
-   python3 ~/.gemini/config/skills/exam-outline-optimizer/scripts/memory_model.py \
+   python3 <skill-dir>/scripts/memory_model.py \
      --blank-only --out-dir .exam-sim/<course_id>/blank_check/ --blank-paper-id paper_01
    ```
 3. Run 1 fresh Student subagent on `degraded_memory_blank.json` + `paper_01_questions.json` → audit with the Grader & Auditor into `graded_blank.json`.
 4. Verify with `evaluator_stats.py`:
    ```bash
-   python3 ~/.gemini/config/skills/exam-outline-optimizer/scripts/evaluator_stats.py \
+   python3 <skill-dir>/scripts/evaluator_stats.py \
      --check-blank .exam-sim/<course_id>/blank_check/graded_blank.json
    ```
    - **`PASS`**: Non-guess score is `0.0`, subjective score is `0.0`, objective questions fall strictly to pure random blind-guess expectation (~25% MCQ / 50% TF). Proceed!
-   - **`WARN`**: Auditor blocked all leak attempts, but Student tried to leak `> 10%` of points → switch Student subagent to a lighter model (`flash_lite`).
+   - **`WARN`**: Auditor blocked all leak attempts, but Student tried to leak `> 10%` of points → tighten the Student prompt/isolation or switch to a weaker Student model.
    - **`FAIL`** (exit code 2): Unblocked prior knowledge slipped past the Auditor → **stop and tighten isolation/auditing before benchmarking outlines**.
 
 ### Phase 2: Outline Parsing & Atomization
-- Read the user's outline file (for PDFs, inspect with `read_file` using `DocumentOptions` `ContentLayers: ["page_text", "page_image"]` so tables/diagrams/structure are preserved accurately).
+- Read the user's outline file (for PDFs, read it page by page, visually checking tables/diagrams/structure so they are preserved accurately).
 - Break the outline into atomic knowledge units `atomic_outline.json` (`[M-001]` .. `[M-N]`), tagging each unit with:
   - `id`, `chapter`, `title`, `content`
   - `char_count` (effective Chinese characters or equivalent word weight)
@@ -112,7 +112,7 @@ Before trusting any outline scores, verify that your Student + Auditor isolation
 Run [memory_model.py](./scripts/memory_model.py):
 
 ```bash
-python3 ~/.gemini/config/skills/exam-outline-optimizer/scripts/memory_model.py \
+python3 <skill-dir>/scripts/memory_model.py \
   --profile .exam-sim/<course_id>/profile.json \
   --schedule .exam-sim/<course_id>/schedule.json \
   --outline .exam-sim/<course_id>/runs/<run_id>/atomic_outline.json \
@@ -133,8 +133,8 @@ What this automatically models:
 ### Phase 4: 10 Independent Closed-Book Exams + Anti-Prior-Leak Grading
 Read [student_auditor_protocol.md](./references/student_auditor_protocol.md).
 
-For each exam `j` in `01..10` (can be fanned out in parallel batches using `invoke_subagent` or `run_workflow`):
-1. **Student Subagent (Fresh per paper, prefer `Model: "flash_lite"` or `"flash"`)**:
+For each exam `j` in `01..10` (can be fanned out in parallel batches of fresh isolated subagents):
+1. **Student Subagent (fresh per paper; prefer a weaker model where the platform allows choosing one)**:
    - Inputs: ONLY `degraded_memory_0j.json` and `paper_0j_questions.json`.
    - Output: `student_answers_0j.json` containing cited `[M-xxx]` IDs and strictly grounded answers (or `[UNCOVERED]`).
 2. **Grader & Anti-Leak Auditor Subagent (Separate from Student)**:
@@ -145,7 +145,7 @@ For each exam `j` in `01..10` (can be fanned out in parallel batches using `invo
 Run [evaluator_stats.py](./scripts/evaluator_stats.py):
 
 ```bash
-python3 ~/.gemini/config/skills/exam-outline-optimizer/scripts/evaluator_stats.py \
+python3 <skill-dir>/scripts/evaluator_stats.py \
   --run-dir .exam-sim/<course_id>/runs/<run_id>/ \
   --leaderboard .exam-sim/<course_id>/leaderboard.json \
   --run-label "<e.g., v2_表格精简版.pdf>" \

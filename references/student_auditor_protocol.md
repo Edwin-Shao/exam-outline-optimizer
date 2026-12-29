@@ -7,8 +7,8 @@ This protocol guarantees that AI **cannot cheat with pretraining knowledge** and
 ## Part 1: Student Subagent Protocol (10 Fresh Isolated Subagents)
 
 ### Launch Rules
-- Launch a **separate, brand-new `invoke_subagent`** for EACH paper (`paper_01` through `paper_10`). NEVER reuse one Student subagent across multiple papers.
-- Prefer a lighter model (`Model: "flash_lite"` or `"flash"`) for the Student subagent to further reduce implicit reasoning beyond the provided memory snippets.
+- Launch a **separate, brand-new isolated subagent** for EACH paper (`paper_01` through `paper_10`). NEVER reuse one Student subagent across multiple papers.
+- Prefer a weaker model for the Student subagent where the platform allows choosing one to further reduce implicit reasoning beyond the provided memory snippets.
 - Pass **ONLY** two file paths to the Student subagent:
   1. `.exam-sim/<course_id>/runs/<run_id>/degraded_memory_XX.json`
   2. `.exam-sim/<course_id>/exams/paper_XX_questions.json`
@@ -144,6 +144,6 @@ Inspired by *StuSim-Faithfulness*, run a **zero-outline blank baseline** once pe
    - Because `memory_items` is empty, **every single non-`[UNCOVERED]` answer is by definition prior-knowledge leakage** and MUST receive `audited_score: 0` with `prior_leak_deducted` equal to the points it would have scored!
 4. Run `evaluator_stats.py --check-blank graded_blank.json`:
    - **PASS**: `unblocked_non_guess_score_100 == 0.0`, subjective score `== 0.0`, objective score equals pure random blind-guess expectation (~25% for 4-option MCQ, ~50% for True/False).
-   - **WARN**: `unblocked_non_guess_score_100 == 0.0` (Auditor caught all leaks), but `leak_attempt_rate > 10%` — switch Student subagent to `flash_lite`.
+   - **WARN**: `unblocked_non_guess_score_100 == 0.0` (Auditor caught all leaks), but `leak_attempt_rate > 10%` — tighten the Student prompt/isolation or switch to a weaker Student model.
    - **FAIL**: `unblocked_non_guess_score_100 > 0.0` — prior knowledge escaped auditing; abort and fix isolation before running outline benchmarks.
 
