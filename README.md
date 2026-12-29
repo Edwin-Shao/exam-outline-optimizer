@@ -1,5 +1,181 @@
 # Exam Outline Optimizer (`exam-outline-optimizer`)
 
+**English** | [中文](#中文)
+
+An AI Agent Skill plus deterministic simulation engines for **evaluating,
+comparing, and closed-loop optimizing university final-exam study outlines**.
+
+It answers the classic finals-week question: **when the instructor gives no
+exam scope, is an AI-generated study outline actually useful? Too long and you
+cannot finish memorizing it; too short and it misses what is tested. Which
+outline style scores highest within your limited study time?**
+
+---
+
+## Core Features
+
+1. **Three lines of defence against AI prior knowledge (no cheating)**
+   - **Examiner isolation**: the examiner agent reads only the raw course
+     materials (slides / textbook / notes / past papers), never touches the
+     study outline, and physically splits every paper into a questions-only
+     file `paper_XX_questions.json` and a rubric file `paper_XX_rubric.json`.
+   - **10 fully independent closed-book sittings**: each paper is taken by a
+     brand-new isolated student subagent that receives only its degraded
+     memory book plus the questions — no cross-paper memory, no answer key.
+     Every answer must cite memory unit IDs `[M-xxx]`; anything unsupported
+     must be marked `[UNCOVERED]`.
+   - **Independent anti-leak auditor**: after each sitting, a separate grader
+     audits the answers; any point earned with external knowledge outside the
+     degraded memory book is zeroed out and counted in the prior-leak rate.
+   - **Zero-outline blank baseline (inspired by *StuSim-Faithfulness*)**:
+     before benchmarking, the student sits one paper with a completely empty
+     memory book `degraded_memory_blank.json`, verifying the system really
+     compresses the AI to "0 on subjective questions + pure random
+     blind-guess expectation on objective ones (e.g. 25% / 50%)". Otherwise
+     the benchmark scores are not trusted.
+
+2. **Personalized learner profile + hour-scale short-window forgetting curve**
+   ([memory_model.py](./scripts/memory_model.py))
+   - Fits your memorization speed (minutes per 250 characters), next-day
+     retention (inverted to calibrate single-pass memory stability), strengths
+     and weaknesses across four knowledge types, confusion proneness, daily
+     focus-cap fatigue, and late-night penalties.
+   - **Three outline-size regimes**:
+     - **Overloaded**: cannot finish even one pass; the tail is uncovered or
+       only shallowly skimmed;
+     - **Single-pass**: exactly one pass fits, so early material decays
+       heavily before the exam;
+     - **Multi-pass**: a concise outline frees time for pass 2/3 (faster with
+       familiarity), switching to day-2+ review methods (`reread`,
+       `active_recall`, `framework_compare`, `mnemonic_scan`) with overnight
+       spacing consolidation bonuses.
+   - Generates 10 independent **degraded memory books** (clearly retained /
+     fuzzy-masked numbers, formulas and details / completely forgotten).
+
+3. **80%–90% exam-day performance jitter + frozen benchmark leaderboard**
+   ([evaluator_stats.py](./scripts/evaluator_stats.py))
+   - Freezes 10 stylistically varied blind papers per course; every new
+     outline style (dense prose vs. compact tables vs. mnemonic Q&A) retakes
+     the same benchmark from scratch.
+   - Applies an independent random performance multiplier
+     $\epsilon \sim U(0.80, 0.90)$ per paper (customizable) and reports a
+     single headline score, floor score, pass rate, and a persistent
+     comparison leaderboard.
+
+4. **Closed-loop outline optimization (anti-overfitting)**
+   - Diagnoses blind spots, bloat, and memory leaks on a separate set of
+     5 calibration papers, prunes/patches/rewrites to match the student's
+     memory strengths, orders content into ROI tiers, then verifies the
+     result blind on the untouched 10 benchmark papers.
+
+---
+
+## Quick Install (as an Agent Skill)
+
+Clone the repo into your agent's skills directory (the path differs by
+platform), for example:
+
+```bash
+# Muse
+git clone https://github.com/Edwin-Shao/exam-outline-optimizer.git ~/workspace/custom-skills/exam-outline-optimizer
+# Gemini
+git clone https://github.com/Edwin-Shao/exam-outline-optimizer.git ~/.gemini/config/skills/exam-outline-optimizer
+# Project-local (.agents convention)
+git clone https://github.com/Edwin-Shao/exam-outline-optimizer.git .agents/skills/exam-outline-optimizer
+```
+
+`SKILL.md` uses `<skill-dir>` for the install directory; substitute your
+actual path when switching platforms.
+
+Once installed, just ask your agent (e.g. "Use `exam-outline-optimizer` to
+evaluate/compare this final-exam study outline PDF"). It first shows an
+**onboarding checklist** to collect the outline, raw course materials, your
+memorization speed, and available study time, then runs the full simulation.
+
+---
+
+## Repository Layout
+
+```text
+exam-outline-optimizer/
+├── SKILL.md                             # Main workflow & strict isolation protocol
+├── scripts/
+│   ├── memory_model.py                  # Hour-scale forgetting curve, multi-day/multi-method
+│   │                                    # scheduling, 10 degraded memory books (stdlib only)
+│   └── evaluator_stats.py               # 80%-90% jitter, blind-guess credit, leaderboard (stdlib only)
+├── references/
+│   ├── onboarding_checklist.md          # Intake checklist, learner profile & schedule schemas
+│   ├── examiner_guide.md                # Isolated exam generation & paper split rules
+│   ├── student_auditor_protocol.md      # Closed-book student protocol + anti-leak audit rules
+│   └── optimization_playbook.md         # Four-quadrant diagnosis, pruning/patching, ROI tiers
+├── templates/
+│   └── score_comparison_report.md       # Score card & comparison leaderboard template
+├── examples/                            # Runnable sample profile / schedule / atomic outline
+└── tests/
+    └── test_engines.py                  # Engine regression tests (stdlib unittest, zero deps)
+```
+
+Verify your install with the examples first:
+
+```bash
+python3 scripts/memory_model.py --profile examples/profile.json \
+  --schedule examples/schedule.json --outline examples/atomic_outline.json \
+  --out-dir ./run_example/ --num-exams 10 --what-if
+python3 -m unittest discover -s tests -v
+```
+
+---
+
+## Running the Python Engines Standalone (zero third-party dependencies)
+
+```bash
+# 0. (Once per course, before benchmarking) zero-outline blank baseline
+python3 scripts/memory_model.py --blank-only --out-dir ./blank_check/ --blank-paper-id paper_01
+# (after the blank sitting + auditor produce graded_blank.json, verify it)
+python3 scripts/evaluator_stats.py --check-blank ./blank_check/graded_blank.json
+
+# 1. Simulate your memory trajectory and generate 10 degraded memory books
+#    (add --what-if for study-time / review-method sensitivity)
+python3 scripts/memory_model.py \
+  --profile profile.json \
+  --schedule schedule.json \
+  --outline atomic_outline.json \
+  --out-dir ./run_v1/ \
+  --num-exams 10 \
+  --what-if
+
+# 2. Aggregate the 10 audited papers, apply 80%-90% exam-day jitter,
+#    and update the comparison leaderboard
+python3 scripts/evaluator_stats.py \
+  --run-dir ./run_v1/ \
+  --leaderboard ./leaderboard.json \
+  --run-label "v1_table_compact.pdf" \
+  --outline-style "table+bullets" \
+  --jitter-min 0.80 \
+  --jitter-max 0.90
+```
+
+Inputs are strictly validated with readable errors (no tracebacks): the
+outline must be non-empty, unit `id`s must exist and be unique, and
+knowledge-type/format values must be legal; graded files must contain exactly
+10 papers by default (calibration runs can override with `--expected-papers`),
+no question score may exceed its maximum, the jitter range must satisfy
+`0 < min <= max <= 1`, and an empty blank paper no longer vacuously passes.
+For non-100-point papers, loss breakdowns and weak-topic losses are
+normalized to a 100-point scale.
+
+---
+
+## License
+
+MIT
+
+---
+
+# 中文
+
+[English](#exam-outline-optimizer-exam-outline-optimizer) | **中文**
+
 一个用于**评测、横向对比与闭环优化大学期末复习提纲**的 AI Agent Skill 与确定性仿真引擎。
 
 解决期末周最经典的痛点：**老师不给考试范围，用 AI 总结出的复习提纲到底有没有用？写太长背不完、写太短考不到，哪一种提纲写法在有限复习时间里拿分最高？**
