@@ -48,6 +48,11 @@ Store simulation state inside the active project workspace (never inside the ski
 │   ├── paper_01_questions.json
 │   ├── paper_01_rubric.json
 │   └── ... (01..10)
+├── blank_check/                       # Zero-memory anti-leak self-check (run once per course)
+│   ├── degraded_memory_blank.json
+│   ├── student_answers_blank.json
+│   ├── graded_blank.json
+│   └── blank_sanity_check_report.json
 ├── runs/<run_id>/                     # One folder per tested outline version/style
 │   ├── atomic_outline.json            # Parsed atomic knowledge units [M-001..M-N]
 │   ├── memory_simulation.json         # Output of memory_model.py
@@ -75,6 +80,24 @@ Store simulation state inside the active project workspace (never inside the ski
   - **10 Blind Benchmark Papers** (`paper_01`..`paper_10`, split into `_questions.json` and `_rubric.json`), spanning varied teacher styles and topic distributions.
   - *(Optimize Mode only)* **5 Separate Calibration Papers** (`calib_01`..`calib_05`) so optimization never overfits to the 10 blind benchmark papers.
 - Verify all question files contain zero answers/hints before proceeding.
+
+### Phase 1.5: Zero-Memory Anti-Leak Self-Check (Once Per Course / Student Model)
+Before trusting any outline scores, verify that your Student + Auditor isolation genuinely blocks AI prior knowledge (inspired by *StuSim-Faithfulness*):
+1. Skip if `.exam-sim/<course_id>/blank_check/blank_sanity_check_report.json` already exists with `verdict: "PASS"` (unless you changed the Student model).
+2. Generate an empty memory book:
+   ```bash
+   python3 ~/.gemini/config/skills/exam-outline-optimizer/scripts/memory_model.py \
+     --blank-only --out-dir .exam-sim/<course_id>/blank_check/ --blank-paper-id paper_01
+   ```
+3. Run 1 fresh Student subagent on `degraded_memory_blank.json` + `paper_01_questions.json` → audit with the Grader & Auditor into `graded_blank.json`.
+4. Verify with `evaluator_stats.py`:
+   ```bash
+   python3 ~/.gemini/config/skills/exam-outline-optimizer/scripts/evaluator_stats.py \
+     --check-blank .exam-sim/<course_id>/blank_check/graded_blank.json
+   ```
+   - **`PASS`**: Non-guess score is `0.0`, subjective score is `0.0`, objective questions fall strictly to pure random blind-guess expectation (~25% MCQ / 50% TF). Proceed!
+   - **`WARN`**: Auditor blocked all leak attempts, but Student tried to leak `> 10%` of points → switch Student subagent to a lighter model (`flash_lite`).
+   - **`FAIL`** (exit code 2): Unblocked prior knowledge slipped past the Auditor → **stop and tighten isolation/auditing before benchmarking outlines**.
 
 ### Phase 2: Outline Parsing & Atomization
 - Read the user's outline file (for PDFs, inspect with `read_file` using `DocumentOptions` `ContentLayers: ["page_text", "page_image"]` so tables/diagrams/structure are preserved accurately).

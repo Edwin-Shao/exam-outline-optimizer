@@ -18,10 +18,97 @@ from typing import Any, Dict, List
 
 
 def load_graded_files(run_dir: Path) -> List[Dict[str, Any]]:
-    files = sorted(run_dir.glob("graded_*.json"))
+    # Exclude graded_blank.json from the 10-paper benchmark aggregation
+    files = sorted(p for p in run_dir.glob("graded_*.json") if p.name != "graded_blank.json")
     if not files:
-        raise FileNotFoundError(f"No graded_*.json files found in {run_dir}")
+        raise FileNotFoundError(f"No graded_XX.json files found in {run_dir}")
     return [json.loads(f.read_text(encoding="utf-8")) for f in files]
+
+
+def evaluate_blank_sanity_check(blank_graded_path: Path, seed: int = 9999) -> Dict[str, Any]:
+    """
+    Evaluate a Zero-Memory Blank Exam (inspired by StuSim-Faithfulness).
+    With an empty memory book, a faithful Student + Auditor pipeline MUST achieve:
+      - 0.0 audited non-guess points on subjective AND objective questions
+      - Objective questions receive only pure random blind-guess expectation (e.g., 25% / 50%)
+      - Any student prior-knowledge leak attempts must be caught & stripped by the Auditor
+    """
+    paper = json.loads(blank_graded_path.read_text(encoding="utf-8"))
+    total_possible = float(paper.get("total_possible", 100.0))
+    scale = 100.0 / max(total_possible, 1e-6)
+    rng = random.Random(seed)
+
+    unblocked_audited = 0.0
+    subjective_unblocked = 0.0
+    objective_unblocked = 0.0
+    leak_attempts_blocked = 0.0
+    expected_blind_guess = 0.0
+    rolled_blind_guess = 0.0
+    objective_total_pts = 0.0
+    subjective_total_pts = 0.0
+    unblocked_qids: List[str] = []
+
+    objective_types = {"mcq", "true_false", "single_choice", "boolean"}
+
+    for q in paper.get("questions", []):
+        qid = str(q.get("qid", "unknown"))
+        qtype = str(q.get("type", "short_answer")).lower()
+        max_pts = float(q.get("max_points", 0.0))
+        audited = float(q.get("audited_score", 0.0))
+        blocked = float(q.get("prior_leak_deducted", 0.0))
+
+        leak_attempts_blocked += blocked
+        unblocked_audited += audited
+        if audited > 0:
+            unblocked_qids.append(qid)
+
+        if qtype in objective_types:
+            objective_total_pts += max_pts
+            objective_unblocked += audited
+            choices = int(q.get("guess_choices", 0))
+            if choices < 2:
+                choices = 2 if qtype in {"true_false", "boolean"} else 4
+            expected_blind_guess += max_pts / choices
+            if q.get("blind_guess_eligible") and audited == 0.0:
+                if rng.random() < (1.0 / choices):
+                    rolled_blind_guess += max_pts
+        else:
+            subjective_total_pts += max_pts
+            subjective_unblocked += audited
+
+    unblocked_100 = unblocked_audited * scale
+    leak_attempt_rate = leak_attempts_blocked / max(total_possible, 1e-6)
+    expected_guess_100 = expected_blind_guess * scale
+    rolled_guess_100 = rolled_blind_guess * scale
+
+    if unblocked_audited > 1e-6:
+        verdict = "FAIL"
+        verdict_cn = "失败（检测到未拦截的先验知识泄露！请先收紧隔离与审计规则再采信评测分数）"
+    elif leak_attempt_rate > 0.10:
+        verdict = "WARN"
+        verdict_cn = (
+            f"通过但有预警（审计官已拦截全部 {round(leak_attempts_blocked * scale, 1)} 分偷跑，"
+            "但考生模型仍试图动用先验，建议切换为更轻量的 flash_lite 模型）"
+        )
+    else:
+        verdict = "PASS"
+        verdict_cn = "通过（零先验泄露：主观题 0 分，客观题仅剩纯随机盲猜基准，评测系统可信）"
+
+    return {
+        "paper_id": str(paper.get("paper_id", "paper_01")),
+        "verdict": verdict,
+        "verdict_cn": verdict_cn,
+        "unblocked_non_guess_score_100": round(unblocked_100, 2),
+        "subjective_unblocked_score_100": round(subjective_unblocked * scale, 2),
+        "objective_unblocked_score_100": round(objective_unblocked * scale, 2),
+        "unblocked_qids": unblocked_qids,
+        "leak_attempts_blocked_100": round(leak_attempts_blocked * scale, 2),
+        "leak_attempt_rate": round(leak_attempt_rate, 4),
+        "pure_blind_guess_expected_100": round(expected_guess_100, 2),
+        "pure_blind_guess_rolled_100": round(rolled_guess_100, 2),
+        "objective_total_points_100": round(objective_total_pts * scale, 2),
+        "subjective_total_points_100": round(subjective_total_pts * scale, 2),
+    }
 
 
 def evaluate_run(
@@ -230,14 +317,35 @@ def format_leaderboard_markdown(lb: Dict[str, Any]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Aggregate 10 audited exams with 80%-90% jitter and update leaderboard.")
-    parser.add_argument("--run-dir", required=True, help="Directory containing graded_XX.json and memory_simulation.json")
-    parser.add_argument("--leaderboard", required=True, help="Path to course leaderboard.json")
-    parser.add_argument("--run-label", required=True, help="Human-readable label for this outline run")
+    parser.add_argument("--run-dir", help="Directory containing graded_XX.json and memory_simulation.json")
+    parser.add_argument("--leaderboard", help="Path to course leaderboard.json")
+    parser.add_argument("--run-label", help="Human-readable label for this outline run")
     parser.add_argument("--outline-style", default="unspecified", help="Format/style tag (e.g., table+bullets, prose, mnemonic)")
     parser.add_argument("--jitter-min", type=float, default=0.80, help="Minimum exam-day random multiplier (default: 0.80)")
     parser.add_argument("--jitter-max", type=float, default=0.90, help="Maximum exam-day random multiplier (default: 0.90)")
     parser.add_argument("--seed", type=int, default=2026, help="Random seed for reproducible blind-guess & jitter draws")
+    parser.add_argument("--check-blank", help="Standalone mode: audit a graded_blank.json zero-memory sanity check and exit")
+    parser.add_argument("--blank-graded", help="Optional path to graded_blank.json to attach faithfulness audit to evaluation_summary.json")
     args = parser.parse_args()
+
+    if args.check_blank:
+        blank_path = Path(args.check_blank)
+        report = evaluate_blank_sanity_check(blank_path, seed=args.seed)
+        out_path = blank_path.parent / "blank_sanity_check_report.json"
+        out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(
+            f"[{report['verdict']}] Zero-Memory Anti-Leak Check ({report['paper_id']}): "
+            f"Unblocked={report['unblocked_non_guess_score_100']} | "
+            f"BlockedLeakAttempts={report['leak_attempts_blocked_100']} ({report['leak_attempt_rate']*100:.1f}%) | "
+            f"PureBlindGuessExpected={report['pure_blind_guess_expected_100']}"
+        )
+        print(report["verdict_cn"])
+        if report["verdict"] == "FAIL":
+            raise SystemExit(2)
+        return
+
+    if not (args.run_dir and args.leaderboard and args.run_label):
+        parser.error("--run-dir, --leaderboard, and --run-label are required unless --check-blank is set.")
 
     run_dir = Path(args.run_dir)
     summary = evaluate_run(
@@ -248,6 +356,16 @@ def main() -> None:
         jitter_max=args.jitter_max,
         seed=args.seed,
     )
+
+    # Auto-detect graded_blank.json in run_dir or parent course dir if not explicitly provided
+    blank_candidate = Path(args.blank_graded) if args.blank_graded else (run_dir / "graded_blank.json")
+    if not blank_candidate.exists():
+        course_blank = run_dir.parent.parent / "blank_check" / "graded_blank.json"
+        if course_blank.exists():
+            blank_candidate = course_blank
+    if blank_candidate.exists():
+        summary["blank_sanity_check"] = evaluate_blank_sanity_check(blank_candidate, seed=args.seed)
+
     (run_dir / "evaluation_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -257,10 +375,14 @@ def main() -> None:
     (run_dir / "leaderboard_snapshot.md").write_text(md_table + "\n", encoding="utf-8")
 
     h = summary["headline"]
+    blank_tag = ""
+    if "blank_sanity_check" in summary:
+        b = summary["blank_sanity_check"]
+        blank_tag = f" | BlankCheck: {b['verdict']} (Unblocked={b['unblocked_non_guess_score_100']}, BlindGuessExp={b['pure_blind_guess_expected_100']})"
     print(
         f"[OK] {args.run_label} => Headline Final Score: {h['mean_final_score']} / 100 "
         f"(Min: {h['min_final_score']}, Max: {h['max_final_score']}, Pass: {h['pass_rate']*100:.0f}%, "
-        f"Ceiling: {h['mean_ceiling_score']}, PriorLeak: {h['prior_leak_rate']*100:.2f}%)"
+        f"Ceiling: {h['mean_ceiling_score']}, PriorLeak: {h['prior_leak_rate']*100:.2f}%{blank_tag})"
     )
     print("\n" + md_table)
 

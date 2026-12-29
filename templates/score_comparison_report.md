@@ -12,6 +12,7 @@
 - **模拟学习状态**：`{{regime_label}}`（平均复习轮次：`{{avg_passes}}` 轮；已学覆盖条目：`{{studied_ratio}}`）
 - **考场发挥系数均值**：`{{mean_jitter}}`
 - **防先验泄露审计**：拦截偷跑扣分 `{{total_prior_leak_deducted}}` 分（泄露率 `{{prior_leak_rate}}`，{{audit_verdict}}）
+- **零提纲空跑防偷跑自检（Blank Baseline）**：`{{blank_check_verdict}}`（未拦截偷跑分 `{{blank_unblocked_score}}` / 纯随机盲猜理论基准 `{{blank_guess_expected}}`）
 
 ---
 

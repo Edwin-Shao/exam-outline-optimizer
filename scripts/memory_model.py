@@ -707,16 +707,53 @@ def run_what_if(
     return {"time_sensitivity": time_scenarios, "method_comparison": method_scenarios}
 
 
+def build_blank_memory_book(paper_id: str = "paper_01") -> Dict[str, Any]:
+    """
+    Create a zero-memory book (empty memory_items) for anti-prior-leak faithfulness
+    calibration (inspired by StuSim-Faithfulness). Any non-guess score on this book
+    proves prior-knowledge leakage or auditor failure.
+    """
+    return {
+        "exam_index": 0,
+        "paper_id": paper_id,
+        "is_blank_sanity_check": True,
+        "stats": {
+            "clear_count": 0,
+            "fuzzy_count": 0,
+            "forgot_count": 0,
+            "total_outline_units": 0,
+        },
+        "memory_items": [],
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Simulate student memory & generate degraded exam memory books.")
-    parser.add_argument("--profile", required=True, help="Path to profile.json")
-    parser.add_argument("--schedule", required=True, help="Path to schedule.json")
-    parser.add_argument("--outline", required=True, help="Path to atomic_outline.json")
-    parser.add_argument("--out-dir", required=True, help="Directory to write memory_simulation.json and degraded_memory_XX.json")
+    parser.add_argument("--profile", help="Path to profile.json (required unless --blank-only)")
+    parser.add_argument("--schedule", help="Path to schedule.json (required unless --blank-only)")
+    parser.add_argument("--outline", help="Path to atomic_outline.json (required unless --blank-only)")
+    parser.add_argument("--out-dir", required=True, help="Directory to write simulation outputs and degraded memory books")
     parser.add_argument("--num-exams", type=int, default=10, help="Number of independent exam memory books (default: 10)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducible sampling")
     parser.add_argument("--what-if", action="store_true", help="Include time and review-method what-if sensitivity tables")
+    parser.add_argument("--blank-only", action="store_true", help="Only emit degraded_memory_blank.json for anti-prior-leak self-check")
+    parser.add_argument("--blank-paper-id", default="paper_01", help="Paper ID used for blank anti-leak check (default: paper_01)")
+    parser.add_argument("--no-blank-check", action="store_true", help="Skip emitting degraded_memory_blank.json")
     args = parser.parse_args()
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.blank_only:
+        blank_book = build_blank_memory_book(args.blank_paper_id)
+        (out_dir / "degraded_memory_blank.json").write_text(
+            json.dumps(blank_book, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(f"[OK] Emitted zero-memory anti-leak check book -> {out_dir / 'degraded_memory_blank.json'}")
+        return
+
+    if not (args.profile and args.schedule and args.outline):
+        parser.error("--profile, --schedule, and --outline are required unless --blank-only is set.")
 
     profile = json.loads(Path(args.profile).read_text(encoding="utf-8"))
     schedule = json.loads(Path(args.schedule).read_text(encoding="utf-8"))
@@ -727,8 +764,6 @@ def main() -> None:
     if args.what_if:
         simulation["what_if"] = run_what_if(profile, schedule, outline_units)
 
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "memory_simulation.json").write_text(
         json.dumps(simulation, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -738,6 +773,12 @@ def main() -> None:
         fname = f"degraded_memory_{book['exam_index']:02d}.json"
         (out_dir / fname).write_text(
             json.dumps(book, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    if not args.no_blank_check:
+        blank_book = build_blank_memory_book(args.blank_paper_id)
+        (out_dir / "degraded_memory_blank.json").write_text(
+            json.dumps(blank_book, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
     s = simulation["summary"]

@@ -12,6 +12,7 @@
    - **出题隔离**：出题教授 Agent 只读取原始课程资料（PPT / 教材 / 笔记 / 往年题），全程严禁接触复习提纲，并将每套试卷物理拆分为纯题目 `paper_XX_questions.json` 与答案采分点 `paper_XX_rubric.json`。
    - **10 套卷完全独立闭卷作答**：每套试卷启动全新隔离的考生 Subagent，只喂给它经过遗忘模型退化后的残缺记忆本 + 纯题目，绝不跨卷记忆、绝不看答案；每题强制引用记忆编号 `[M-xxx]`，无依据必须标记 `[UNCOVERED]`。
    - **独立防偷跑审计官**：作答完成后由独立阅卷审计官核对答案，凡是偷用了残缺记忆本之外的外部专业知识，直接零分拦截并统计先验泄露率。
+   - **零提纲空跑防偷跑自检（Blank Baseline，借鉴 *StuSim-Faithfulness*）**：正式评测前给考生喂一份完全空白的记忆本 `degraded_memory_blank.json` 空跑 1 卷，验证系统是否真能把 AI 压到「主观题 0 分 + 客观题仅剩纯随机盲猜基准（如 25% / 50%）」，否则拒绝采信评测结果。
 
 2. **个性化记忆画像 + 小时级期末短期遗忘曲线**（[memory_model.py](./scripts/memory_model.py)）
    - 适配个人背诵速度（如每 250 字耗时）、隔天遗忘率（精确反解校准 1 轮记忆稳定性）、4 类内容强弱项、易混淆度、每日专注上限疲劳曲线与熬夜折损。
@@ -68,6 +69,11 @@ exam-outline-optimizer/
 ## 独立运行 Python 引擎（无需第三方依赖）
 
 ```bash
+# 0. （每门课首次运行前）零提纲空跑防偷跑自检
+python3 scripts/memory_model.py --blank-only --out-dir ./blank_check/ --blank-paper-id paper_01
+# （考生空本答题 + 审计官输出 graded_blank.json 后执行校验）
+python3 scripts/evaluator_stats.py --check-blank ./blank_check/graded_blank.json
+
 # 1. 运行个人记忆轨迹仿真并生成 10 份残缺记忆本（可加 --what-if 查看时间与回顾方法敏感性）
 python3 scripts/memory_model.py \
   --profile profile.json \

@@ -131,3 +131,19 @@ For every question:
   ]
 }
 ```
+
+---
+
+## Part 3: Zero-Memory Anti-Leak Self-Check (Faithfulness Gate)
+
+Inspired by *StuSim-Faithfulness*, run a **zero-outline blank baseline** once per course before trusting benchmark scores:
+
+1. Generate an empty memory book (`memory_items: []`) via `memory_model.py --blank-only`.
+2. Launch 1 fresh Student subagent using the **exact same prompt and model** you plan to use for the 10 benchmark papers, passing ONLY `degraded_memory_blank.json` and `paper_01_questions.json`.
+3. Grade `student_answers_blank.json` with the Grader & Anti-Leak Auditor into `graded_blank.json`.
+   - Because `memory_items` is empty, **every single non-`[UNCOVERED]` answer is by definition prior-knowledge leakage** and MUST receive `audited_score: 0` with `prior_leak_deducted` equal to the points it would have scored!
+4. Run `evaluator_stats.py --check-blank graded_blank.json`:
+   - **PASS**: `unblocked_non_guess_score_100 == 0.0`, subjective score `== 0.0`, objective score equals pure random blind-guess expectation (~25% for 4-option MCQ, ~50% for True/False).
+   - **WARN**: `unblocked_non_guess_score_100 == 0.0` (Auditor caught all leaks), but `leak_attempt_rate > 10%` — switch Student subagent to `flash_lite`.
+   - **FAIL**: `unblocked_non_guess_score_100 > 0.0` — prior knowledge escaped auditing; abort and fix isolation before running outline benchmarks.
+
