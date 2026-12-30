@@ -107,6 +107,7 @@ Before trusting any outline scores, verify that your Student + Auditor isolation
   - `knowledge_type`: `concept` | `formula` | `fact_detail` | `comparison_framework`
   - `format_style`: `prose` | `bullets` | `table` | `qa_flashcard` | `mnemonic`
   - `prior_familiarity`: `none` | `heard` | `solid` (from user's chapter familiarity input)
+  - `memorizability` (optional): coefficient `m` in [0.6, 1.6] for how easy the unit's wording is to memorize — 1.0 = typical academic text, >1 = plainer/easier, <1 = denser/more jargon. Ten plain words are easier to memorize than ten jargon-heavy words, so equal `char_count` should not cost equal time. Omit it (m = 1.0, original behaviour) or pass `--estimate-memorizability` to estimate it from the unit text; an explicit value always wins over the estimate.
 
 ### Phase 3: Short-Window Forgetting Curve & Multi-Method Schedule Simulation
 Run [memory_model.py](./scripts/memory_model.py):
@@ -127,6 +128,7 @@ What this automatically models:
   - *Overloaded*: outline cannot even finish 1 pass in available time → tail items unstudied (`R = 0`), or rushed shallow encoding.
   - *Single-pass*: outline fits ~1 pass → no second pass; early-day items decay steeply before the exam.
   - *Concise / Multi-pass*: outline finishes early → remaining time automatically schedules Pass 2 / Pass 3+ (faster due to familiarity speedup) and switches to **Day 2+ review methods** (`reread`, `active_recall`, `framework_compare`, `mnemonic_scan`) with overnight spacing consolidation bonuses.
+- **Memorizability coefficient `m`**: study time uses `effective_chars = char_count / m` (easier wording → more units covered per hour), and initial memory stability is scaled by `sqrt(m)` (easier material is forgotten slower, with diminishing returns so the two effects do not double-count). The estimator (`--estimate-memorizability`) scores sentence/clause length, average word length, long-word and jargon density, proper-name/number density and bullet structure against a typical-academic-text reference (m = 1.0). It is a heuristic — calibrate per learner before trusting absolute values; its intended use is fairly comparing outlines written in different styles (plain vs. jargon-dense).
 - **Daily fatigue curve** and **late-night consolidation penalty**.
 - Generates **10 distinct post-forgetting memory books** (`degraded_memory_01.json` .. `degraded_memory_10.json`) where each unit is independently sampled into `clear` (verbatim), `fuzzy` (details/numbers/formulas masked), or `forgot` (removed).
 
@@ -156,6 +158,7 @@ python3 <skill-dir>/scripts/evaluator_stats.py \
 
 - Applies an independent random exam-day performance multiplier $\epsilon_j \sim U(0.80, 0.90)$ to each of the 10 papers and computes randomized blind-guess credit for `[UNCOVERED]` objective questions.
 - Appends the run to `.exam-sim/<course_id>/leaderboard.json`.
+- **Standing rule — always re-run previous outlines under identical conditions**: whenever a new outline version is evaluated, re-run *all* previous outline versions in the same batch — same papers, same profile/schedule, same seed/jitter, same student/grader protocol and grading rubric — and compare only within that batch. Never compare a new run against scores produced in an earlier batch: grader strictness and batch effects shift scores by several points, which can swamp real outline differences. If a previous version genuinely cannot be re-run, state why in the report and flag the comparison as cross-batch.
 - Present results using [score_comparison_report.md](./templates/score_comparison_report.md), prominently displaying the **headline final score**, the **multi-outline comparison leaderboard**, and the **top missing/redundant items**.
 
 ### Phase 6 (Optional — Optimize Mode Only): Closed-Loop Outline Optimization

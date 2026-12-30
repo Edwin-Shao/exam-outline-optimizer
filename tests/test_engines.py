@@ -146,6 +146,98 @@ class MemoryModelTests(unittest.TestCase):
             )
 
 
+class MemorizabilityTests(unittest.TestCase):
+    def test_absent_and_one_are_identical(self):
+        # Backward compatibility: no m field must reproduce the old model.
+        plain = mm.simulate_memory(PROFILE, SCHEDULE, make_units())
+        units = make_units()
+        for u in units:
+            u["memorizability"] = 1.0
+        explicit = mm.simulate_memory(PROFILE, SCHEDULE, units)
+        for key in ("studied_units", "average_passes", "avg_retention_at_exam",
+                    "avg_p_clear", "total_pass1_hours_needed"):
+            self.assertEqual(plain["summary"][key], explicit["summary"][key], key)
+        self.assertEqual(
+            [u["pass1_minutes"] for u in plain["units"]],
+            [u["pass1_minutes"] for u in explicit["units"]],
+        )
+        self.assertEqual(plain["summary"]["mean_memorizability"], 1.0)
+        self.assertEqual(
+            plain["summary"]["effective_total_chars"], plain["summary"]["total_chars"]
+        )
+
+    def test_easier_covers_more_harder_covers_less(self):
+        # Fixed time, overloaded outline: m>1 must study more units and
+        # retain more; m<1 the opposite. This is the whole point of m.
+        tight = {"sessions": [
+            {"day": 1, "hours": 1.0, "hours_before_exam_at_end": 26.0,
+             "review_method": "active_recall"},
+            {"day": 2, "hours": 1.0, "hours_before_exam_at_end": 2.0,
+             "review_method": "active_recall"},
+        ], "overload_behavior": "truncate_tail"}
+        results = {}
+        for m in (0.7, 1.0, 1.4):
+            units = make_units(n=60, char_count=150)
+            for u in units:
+                u["memorizability"] = m
+            results[m] = mm.simulate_memory(PROFILE, tight, units)["summary"]
+        self.assertLess(results[0.7]["studied_units"], results[1.0]["studied_units"])
+        self.assertLess(results[1.0]["studied_units"], results[1.4]["studied_units"])
+        self.assertLess(results[0.7]["avg_retention_at_exam"],
+                        results[1.4]["avg_retention_at_exam"])
+        self.assertLess(results[1.4]["effective_total_chars"],
+                        results[1.0]["effective_total_chars"])
+
+    def test_pass1_minutes_scale_inverse_to_m(self):
+        unit = make_units(1)[0]
+        base = mm.compute_pass1_minutes(unit, PROFILE)
+        unit["memorizability"] = 1.25
+        self.assertAlmostEqual(mm.compute_pass1_minutes(unit, PROFILE), base / 1.25)
+
+    def test_validation_bounds(self):
+        for bad in (0.5, 1.7, "easy", True):
+            units = make_units(1)
+            units[0]["memorizability"] = bad
+            with self.assertRaisesRegex(ValueError, "memorizability"):
+                mm.simulate_memory(PROFILE, SCHEDULE, units)
+        for ok in (0.6, 1.6):
+            units = make_units(1)
+            units[0]["memorizability"] = ok
+            mm.simulate_memory(PROFILE, SCHEDULE, units)  # must not raise
+
+    def test_estimator_plain_beats_jargon(self):
+        plain = (
+            "People buy things for two reasons. Some buy because they love "
+            "the thing itself. Some buy for a reward, like cash back. "
+            "Paying people can kill the love they had. So pay with care."
+        )
+        jargon = (
+            "The operationalisation of motivational heterogeneity within "
+            "incentivisation architectures problematises the "
+            "conceptualisation of intrinsic orientation, insofar as "
+            "externalities of commodification and responsibilisation "
+            "reconfigure subjectivity through performativity."
+        )
+        self.assertGreater(mm.estimate_memorizability(plain), 1.05)
+        self.assertLess(mm.estimate_memorizability(jargon), 0.95)
+        self.assertGreater(mm.estimate_memorizability(plain),
+                           mm.estimate_memorizability(jargon) + 0.15)
+
+    def test_estimator_bounds_and_explicit_wins(self):
+        self.assertEqual(mm.estimate_memorizability("too short"), 1.0)
+        dense = " ".join(["operationalisation"] * 60) + "."
+        self.assertGreaterEqual(mm.estimate_memorizability(dense), mm.MEMORIZABILITY_MIN)
+        units = make_units(2)
+        units[0]["memorizability"] = 0.8
+        filled = mm.fill_estimated_memorizability(units)
+        self.assertEqual(filled[0]["memorizability"], 0.8)
+        self.assertEqual(filled[0]["memorizability_source"], "explicit")
+        self.assertEqual(filled[1]["memorizability_source"], "estimated")
+        self.assertTrue(
+            mm.MEMORIZABILITY_MIN <= filled[1]["memorizability"] <= mm.MEMORIZABILITY_MAX
+        )
+
+
 class EvaluatorTests(unittest.TestCase):
     def _run_dir(self, tmp, n=10, scale=1.0):
         run_dir = Path(tmp) / "run_v1"

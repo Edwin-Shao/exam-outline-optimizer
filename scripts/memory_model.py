@@ -80,6 +80,38 @@ FAMILIARITY_MULT = {
     "solid": 0.45,
 }
 
+# Memorizability coefficient m: how easy a unit's wording is to memorize.
+# m = 1.0 is typical academic outline text (the pre-existing behaviour);
+# m > 1 is plainer/easier, m < 1 is denser/more jargon-heavy. Ten plain
+# words are easier to memorize than ten jargon-heavy words, so equal
+# char_counts should not cost equal study time.
+#   study time:  effective_chars = char_count / m   (easier -> more
+#                units covered per hour)
+#   retention:   initial stability x sqrt(m)        (easier material is
+#                also forgotten slower, but only with diminishing
+#                returns so the two effects do not double-count)
+MEMORIZABILITY_MIN = 0.6
+MEMORIZABILITY_MAX = 1.6
+
+# Small academic-jargon list for the text estimator. Deliberately short:
+# it is a density signal, not a dictionary, and long-word density already
+# captures most of the effect.
+ACADEMIC_JARGON = frozenset(
+    """
+    heterogeneity operationalisation operationalization conceptualisation
+    conceptualization problematisation problematization institutionalisation
+    institutionalization commodification responsibilisation performativity
+    governmentality intersectionality epistemological ontological
+    methodological paradigmatic discursive sociocultural psychographic
+    ethnographic netnography disintermediation reintermediation
+    hyperpersonalisation hyperpersonalization personalisation personalization
+    contextualisation contextualization gamification incentivisation
+    incentivization externalities internalisation internalization
+    appropriation prosumption affordances materiality relationality
+    liminality reflexivity subjectivity intersubjectivity
+    """.split()
+)
+
 
 def validate_inputs(
     profile: Dict[str, Any],
@@ -140,6 +172,16 @@ def validate_inputs(
         cc = unit.get("char_count")
         if cc is not None and (not isinstance(cc, (int, float)) or isinstance(cc, bool) or cc <= 0):
             raise ValueError(f"Outline unit {uid}: char_count must be a positive number, got {cc!r}.")
+        mem = unit.get("memorizability")
+        if mem is not None and (
+            not isinstance(mem, (int, float))
+            or isinstance(mem, bool)
+            or not (MEMORIZABILITY_MIN <= float(mem) <= MEMORIZABILITY_MAX)
+        ):
+            raise ValueError(
+                f"Outline unit {uid}: memorizability must be a number in "
+                f"[{MEMORIZABILITY_MIN}, {MEMORIZABILITY_MAX}], got {mem!r}."
+            )
         for field, allowed in (
             ("knowledge_type", DEFAULT_TYPE_MULT),
             ("format_style", DEFAULT_FORMAT_MULT),
@@ -191,6 +233,78 @@ def estimate_effective_chars(text: str, explicit_count: Optional[int] = None) ->
     return max(15, cjk + int(latin_words * 1.5))
 
 
+def estimate_memorizability(text: str) -> float:
+    """
+    Estimate m from unit text features (stdlib only, bounded heuristic).
+
+    Reference point (m = 1.0) is typical academic outline text: ~16-word
+    sentences, ~7-word clauses, ~6.4-char average word, 16% long words
+    (>=10 chars), 5% proper names, 1% numeric tokens, 0.5% jargon-list
+    words. Shorter sentences/clauses, shorter and plainer words, and
+    bullet structure raise m; long words, jargon, dense proper names and
+    numbers lower it. The result is clamped to
+    [MEMORIZABILITY_MIN, MEMORIZABILITY_MAX].
+
+    This is a heuristic, not a measurement: calibrate against the actual
+    learner (e.g. time them memorizing one plain and one dense unit and
+    rescale m) before trusting absolute values. Relative comparisons of
+    outlines written in different styles are the intended use.
+    """
+    # Strip a leading "[T1Q1 · Define]"-style tag: it is metadata, not prose.
+    body = re.sub(r"^\s*\[[^\]]+\]\s*", "", str(text or ""))
+    words = re.findall(r"[A-Za-z][A-Za-z'-]*", body)
+    if len(words) < 5:
+        return 1.0
+    n = len(words)
+    sentences = [s for s in re.split(r"[.!?]+", body) if len(s.split()) > 2] or [body]
+    clauses = [s for s in re.split(r"[.!?;:,]+", body) if len(s.split()) > 2] or [body]
+    sent_len = n / len(sentences)
+    clause_len = n / len(clauses)
+    avg_word_len = sum(len(w) for w in words) / n
+    long_word_density = sum(1 for w in words if len(w) >= 10) / n
+    proper_name_density = len(re.findall(r"(?<!^)\b[A-Z][a-z]{2,}\b", body)) / n
+    numeric_density = len(re.findall(r"\b\d+(?:\.\d+)?%?\b", body)) / n
+    jargon_density = sum(1 for w in words if w.lower() in ACADEMIC_JARGON) / n
+    bullets = len(re.findall(r"(?:^|\n)\s*(?:[-*•]|\d+[.)])\s", body)) + body.count("•")
+    bullets_per_100_words = bullets / max(n / 100.0, 0.01)
+
+    log_m = (
+        -0.22 * math.log(sent_len / 16.0)
+        - 0.18 * math.log(clause_len / 7.0)
+        - 0.55 * math.log(avg_word_len / 6.4)
+        - 1.2 * (long_word_density - 0.16)
+        - 0.8 * (proper_name_density - 0.05)
+        - 2.0 * (numeric_density - 0.01)
+        - 6.0 * (jargon_density - 0.005)
+        + 0.03 * min(bullets_per_100_words, 3.0)
+    )
+    return max(MEMORIZABILITY_MIN, min(MEMORIZABILITY_MAX, math.exp(log_m)))
+
+
+def resolve_memorizability(unit: Dict[str, Any], estimate: bool = False) -> float:
+    """Explicit memorizability wins; else estimate from text if asked; else 1.0."""
+    mem = unit.get("memorizability")
+    if mem is not None:
+        return float(mem)
+    if estimate:
+        return estimate_memorizability(str(unit.get("content", "")))
+    return 1.0
+
+
+def fill_estimated_memorizability(units: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Return copies with memorizability estimated from text where absent."""
+    filled = []
+    for unit in units:
+        copy = dict(unit)
+        if copy.get("memorizability") is None:
+            copy["memorizability"] = round(estimate_memorizability(str(copy.get("content", ""))), 4)
+            copy["memorizability_source"] = "estimated"
+        else:
+            copy.setdefault("memorizability_source", "explicit")
+        filled.append(copy)
+    return filled
+
+
 def compute_pass1_minutes(
     unit: Dict[str, Any],
     profile: Dict[str, Any],
@@ -217,12 +331,16 @@ def compute_pass1_minutes(
     w_fmt = float(fmt_mults.get(fmt, 1.0))
     w_fam = float(FAMILIARITY_MULT.get(str(fam_override), 1.0))
 
-    # Working-memory chunk overload penalty for overly long unstructured blocks
+    # Working-memory chunk overload penalty for overly long unstructured blocks.
+    # Based on raw length (block structure), not m-adjusted length, so the
+    # memorizability discount is not applied twice to the same effect.
     chunk_penalty = 1.0
     if eff_chars > 160 and fmt in ("prose", "bullets"):
         chunk_penalty += 0.15 * ((eff_chars - 160) / 160.0)
 
-    return (eff_chars / chars_per_min) * w_type * w_fmt * w_fam * chunk_penalty
+    # Easier wording -> fewer effective chars -> more units per hour.
+    mem = resolve_memorizability(unit)
+    return (eff_chars / mem / chars_per_min) * w_type * w_fmt * w_fam * chunk_penalty
 
 
 def pick_auto_review_method(
@@ -340,6 +458,7 @@ def simulate_memory(
                 ),
                 "knowledge_type": str(unit.get("knowledge_type", "concept")),
                 "format_style": fmt,
+                "memorizability": resolve_memorizability(unit),
                 "pass1_minutes": p1_min,
                 "passes": 0,
                 "stability_hours": 0.0,
@@ -421,6 +540,7 @@ def simulate_memory(
                 it["stability_hours"] = (
                     base_stability
                     * fmt_bonus
+                    * math.sqrt(it["memorizability"])
                     * s["consolidation_mult"]
                     * skim_stability_penalty
                     * fragmentation_penalty
@@ -576,6 +696,7 @@ def simulate_memory(
             head["stability_hours"] = (
                 base_stability
                 * FORMAT_STABILITY_BONUS.get(head["format_style"], 1.0)
+                * math.sqrt(head["memorizability"])
                 * skim_stability_penalty
                 * (frac_done ** 1.5)
                 * (0.92 ** head["partial_sessions"])
@@ -614,6 +735,8 @@ def simulate_memory(
                 "char_count": it["char_count"],
                 "knowledge_type": it["knowledge_type"],
                 "format_style": it["format_style"],
+                "memorizability": round(it["memorizability"], 4),
+                "effective_char_count": round(it["char_count"] / it["memorizability"], 1),
                 "pass1_minutes": round(it["pass1_minutes"], 2),
                 "passes": it["passes"],
                 "methods_used": it["methods_used"],
@@ -659,6 +782,12 @@ def simulate_memory(
         "summary": {
             "total_units": len(unit_results),
             "total_chars": total_chars,
+            "effective_total_chars": round(
+                sum(it["char_count"] / it["memorizability"] for it in items), 1
+            ),
+            "mean_memorizability": round(
+                sum(it["memorizability"] for it in items) / max(len(items), 1), 4
+            ),
             "total_pass1_hours_needed": round(total_pass1_minutes / 60.0, 2),
             "total_raw_study_hours": round(total_raw_hours, 2),
             "total_effective_study_hours": round(total_eff_hours, 2),
@@ -862,6 +991,7 @@ def main() -> None:
     parser.add_argument("--num-exams", type=int, default=10, help="Number of independent exam memory books (default: 10)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducible sampling")
     parser.add_argument("--what-if", action="store_true", help="Include time and review-method what-if sensitivity tables")
+    parser.add_argument("--estimate-memorizability", action="store_true", help="Estimate each unit's memorizability coefficient m from its text (explicit m in the outline always wins); default m=1.0 reproduces the original model")
     parser.add_argument("--blank-only", action="store_true", help="Only emit degraded_memory_blank.json for anti-prior-leak self-check")
     parser.add_argument("--blank-paper-id", default="paper_01", help="Paper ID used for blank anti-leak check (default: paper_01)")
     parser.add_argument("--no-blank-check", action="store_true", help="Skip emitting degraded_memory_blank.json")
@@ -892,6 +1022,8 @@ def main() -> None:
     except json.JSONDecodeError as exc:
         parser.error(f"Invalid JSON in an input file: {exc.msg} (line {exc.lineno}).")
     outline_units = outline_raw["units"] if isinstance(outline_raw, dict) and "units" in outline_raw else outline_raw
+    if args.estimate_memorizability:
+        outline_units = fill_estimated_memorizability(outline_units)
 
     try:
         simulation = simulate_memory(profile, schedule, outline_units)

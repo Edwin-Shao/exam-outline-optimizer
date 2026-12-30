@@ -51,6 +51,17 @@ outline style scores highest within your limited study time?**
        spacing consolidation bonuses.
    - Generates 10 independent **degraded memory books** (clearly retained /
      fuzzy-masked numbers, formulas and details / completely forgotten).
+   - **Memorizability coefficient `m`** (per unit, 0.6–1.6, default 1.0):
+     plain wording is easier to memorize than jargon at the same length, so
+     study time uses `effective_chars = char_count / m` (easier → more
+     covered per hour) and initial memory stability scales by `sqrt(m)`
+     (forgotten slower, diminishing returns to avoid double counting).
+     `--estimate-memorizability` estimates `m` from text features (sentence
+     and clause length, word length, long-word/jargon density, proper-name
+     and number density, bullet structure) centred on typical academic
+     text = 1.0; an explicit `m` always wins. It is a heuristic — calibrate
+     it per learner; the intended use is fairly comparing outlines written
+     in different styles.
 
 3. **80%–90% exam-day performance jitter + frozen benchmark leaderboard**
    ([evaluator_stats.py](./scripts/evaluator_stats.py))
@@ -61,6 +72,14 @@ outline style scores highest within your limited study time?**
      $\epsilon \sim U(0.80, 0.90)$ per paper (customizable) and reports a
      single headline score, floor score, pass rate, and a persistent
      comparison leaderboard.
+   - **Standing rule — re-run previous outlines under identical conditions**:
+     whenever a new outline version is evaluated, all previous versions are
+     re-run in the same batch (same papers, profile/schedule, seed/jitter,
+     student/grader protocol and rubric) and compared only within that
+     batch. Scores from earlier batches are never compared directly —
+     grader strictness and batch effects shift results by several points.
+     If a version cannot be re-run, the report must say why and flag the
+     comparison as cross-batch.
 
 4. **Closed-loop outline optimization (anti-overfitting)**
    - Diagnoses blind spots, bloat, and memory leaks on a separate set of
@@ -197,10 +216,12 @@ MIT
      - **提纲偏多（`single_pass`）**：只能背一遍，前期内容在考前大幅衰减；
      - **提纲精简（`multi_pass`）**：省下时间自动二刷/三刷（熟悉度加速），支持第二天切换不同回顾方法（`reread` 重读 / `active_recall` 遮住默写 / `framework_compare` 框架对比 / `mnemonic_scan` 考前口诀速过）并触发跨夜间隔巩固加成。
    - 为 10 场模拟考独立抽样生成 10 份**残缺记忆本**（清晰保留 / 模糊遮盖数字公式与细节 / 彻底遗忘移除）。
+   - **好背系数 `m`**（每单元 0.6–1.6，默认 1.0）：同样字数，通俗话比术语堆砌好背，所以学习时间按 `有效字数 = char_count / m` 计算（越好背，每小时覆盖越多），初始记忆稳定性乘 `sqrt(m)`（忘得更慢，边际递减避免重复计数）。`--estimate-memorizability` 可按文本特征自动估计 `m`（句长/分句长、词长、长词与术语密度、专有名词与数字密度、条目结构），以典型学术文本为 1.0 中心；显式填写的 `m` 优先。它是启发式估计，应按具体学习者校准；主要用途是公平比较不同文风的提纲（通俗版 vs 术语版）。
 
 3. **80%–90% 考场发挥随机波动 + 固定盲测卷公平对比榜**（[evaluator_stats.py](./scripts/evaluator_stats.py)）
    - 同一门课固化 10 套风格各异的盲测卷，每次换不同风格的提纲 PDF（如纯文字详版 vs 表格精简版 vs 口诀问答版）都在同一基准上从零重考。
    - 每次考试乘以独立随机发挥系数 $\epsilon \sim U(0.80, 0.90)$（可自定义区间），输出单一核心实战均分、保底分、及格率与历史横向对比排行榜。
+   - **长期规则——新提纲必须同条件重算旧提纲**：每次输入新的提纲版本，都要把之前的全部版本在同一批次重新算一遍（同卷、同档案/计划、同种子/波动、同考生与评分口径），只在同一批次内对比。绝不拿新分数和旧批次分数直接比——评分者严厉程度和批次效应能让分数差出好几分，足以淹没提纲本身的真实差距。某版实在无法重算时，报告必须说明原因，并标注该对比为跨批次。
 
 4. **闭环提纲优化模式（防过拟合）**
    - 在独立的 5 套诊断卷上定位盲区、冗余项与易忘点，按个人记忆强弱项剪枝/补漏/改写助记并按 ROI 三层排序，最后在从未见过的 10 套盲测卷上盲测验收。
